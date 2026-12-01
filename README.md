@@ -315,5 +315,5 @@ Contributions, suggestions, and constructive feedback are warmly welcome.
 Kryptonide is distributed under the **MIT License**. See the [LICENSE](LICENSE) file for complete details.
 
 ```
-Copyright (c) 2026 Ankush Das.
+Build with ❤️ By Ankush and Sednium
 ```
