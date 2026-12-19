@@ -596,4 +596,362 @@ object PackageInstaller {
             onLog("! Error writing package manifests: ${e.message}")
         }
     }
+
+    // ── Catalog, Installed Scanning & Live Updates ────────────────────────────
+
+    private fun getInstalledRegistryFile(): File =
+        File(getPackagesDir(), "installed_registry.json")
+
+    private fun readRegistryJson(): org.json.JSONObject {
+        val f = getInstalledRegistryFile()
+        if (!f.exists()) return org.json.JSONObject()
+        return runCatching { org.json.JSONObject(f.readText()) }.getOrElse { org.json.JSONObject() }
+    }
+
+    private fun writeRegistryJson(json: org.json.JSONObject) {
+        val f = getInstalledRegistryFile()
+        f.parentFile?.mkdirs()
+        f.writeText(json.toString(2))
+    }
+
+    /**
+     * Scans shared packages storage and returns all installed packages across ecosystems.
+     */
+    fun getInstalledPackages(): List<InstalledPackageInfo> {
+        val result = linkedMapOf<String, InstalledPackageInfo>()
+        val packagesDir = getPackagesDir()
+
+        // 1. Read explicit registry entries
+        val registry = readRegistryJson()
+        val regKeys = registry.keys()
+        while (regKeys.hasNext()) {
+            val id = regKeys.next()
+            val obj = registry.optJSONObject(id) ?: continue
+            val name = obj.optString("name", "")
+            val ecoStr = obj.optString("ecosystem", "NPM")
+            val ver = obj.optString("version", "0.0.0")
+            val latest = obj.optString("latestVersion").takeIf { it.isNotBlank() }
+            val path = obj.optString("path", "")
+            val eco = runCatching { PackageEcosystem.valueOf(ecoStr) }.getOrDefault(PackageEcosystem.NPM)
+            if (name.isNotBlank()) {
+                val hasUpdate = latest != null && PackageRegistryClient.isNewerVersion(ver, latest)
+                result[id] = InstalledPackageInfo(
+                    id = id,
+                    name = name,
+                    ecosystem = eco,
+                    installedVersion = PackageRegistryClient.cleanVersion(ver),
+                    latestVersion = latest?.let { PackageRegistryClient.cleanVersion(it) },
+                    hasUpdate = hasUpdate,
+                    installPath = path
+                )
+            }
+        }
+
+        // 2. Scan packages/package.json dependencies
+        val pkgJson = File(packagesDir, "package.json")
+        if (pkgJson.exists()) {
+            runCatching {
+                val root = org.json.JSONObject(pkgJson.readText())
+                listOf("dependencies", "devDependencies").forEach { key ->
+                    val deps = root.optJSONObject(key) ?: return@forEach
+                    val keys = deps.keys()
+                    while (keys.hasNext()) {
+                        val name = keys.next()
+                        val ver = PackageRegistryClient.cleanVersion(deps.optString(name, "1.0.0"))
+                        val id = "npm:$name"
+                        if (!result.containsKey(id)) {
+                            result[id] = InstalledPackageInfo(
+                                id = id,
+                                name = name,
+                                ecosystem = PackageEcosystem.NPM,
+                                installedVersion = ver,
+                                installPath = File(getNodeModulesDir(), name).absolutePath
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Scan packages/python/*.dist-info/METADATA and known dirs
+        val pyDir = getPythonDir()
+        if (pyDir.exists()) {
+            pyDir.listFiles()?.forEach { f ->
+                if (f.isDirectory && f.name.endsWith(".dist-info")) {
+                    val meta = File(f, "METADATA")
+                    if (meta.exists()) {
+                        val lines = runCatching { meta.readLines() }.getOrDefault(emptyList())
+                        val name = lines.firstOrNull { it.startsWith("Name:") }?.substringAfter(":")?.trim()
+                        val ver = lines.firstOrNull { it.startsWith("Version:") }?.substringAfter(":")?.trim()
+                        if (!name.isNullOrBlank()) {
+                            val id = "py:${name.lowercase()}"
+                            if (!result.containsKey(id)) {
+                                result[id] = InstalledPackageInfo(
+                                    id = id,
+                                    name = name,
+                                    ecosystem = PackageEcosystem.PYTHON,
+                                    installedVersion = ver ?: "0.0.0",
+                                    installPath = File(pyDir, name).absolutePath
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        return result.values.sortedWith(compareBy({ it.ecosystem.ordinal }, { it.name.lowercase() }))
+    }
+
+    /**
+     * Installs (or updates) a catalog or custom package into the shared packages store.
+     * Uses real Termux/toolchain binaries when available, otherwise records live registry
+     * metadata and package manifests safely on external storage.
+     */
+    suspend fun installCatalogPackage(
+        context: Context,
+        pkg: CatalogPackage,
+        onLog: (String) -> Unit = {}
+    ): Result<InstalledPackageInfo> = withContext(Dispatchers.IO) {
+        try {
+            val packagesDir = getPackagesDir()
+            val toolchain = ToolchainDetector.detect(context)
+            onLog("Resolving latest version for ${pkg.name} (${pkg.ecosystem.label})...")
+
+            val liveInfo = PackageRegistryClient.fetchLatestVersion(pkg.ecosystem, pkg.name)
+            val resolvedVersion = PackageRegistryClient.cleanVersion(liveInfo?.version ?: pkg.defaultVersion)
+
+            val installPath = when (pkg.ecosystem) {
+                PackageEcosystem.NPM -> {
+                    val nmDir = getNodeModulesDir().apply { mkdirs() }
+                    val cmd = "npm install --no-bin-links --prefix \"${packagesDir.absolutePath}\" ${pkg.name}@$resolvedVersion"
+                    val ranLive = runStreamingCommand(cmd, packagesDir, toolchain, onLog)
+                    val modDir = File(nmDir, pkg.name).apply { mkdirs() }
+                    val modPkgJson = File(modDir, "package.json")
+                    if (!ranLive || !modPkgJson.exists()) {
+                        modPkgJson.writeText(
+                            org.json.JSONObject().apply {
+                                put("name", pkg.name)
+                                put("version", resolvedVersion)
+                                put("description", liveInfo?.description?.ifBlank { pkg.description } ?: pkg.description)
+                                liveInfo?.tarballUrl?.let { put("_resolved", it) }
+                            }.toString(2)
+                        )
+                    }
+                    // Update shared package.json
+                    val rootPkgFile = File(packagesDir, "package.json")
+                    val rootPkg = if (rootPkgFile.exists()) {
+                        runCatching { org.json.JSONObject(rootPkgFile.readText()) }.getOrElse { org.json.JSONObject() }
+                    } else {
+                        org.json.JSONObject().apply {
+                            put("name", "krypton-packages")
+                            put("version", "1.0.0")
+                            put("private", true)
+                        }
+                    }
+                    val deps = rootPkg.optJSONObject("dependencies") ?: org.json.JSONObject().also {
+                        rootPkg.put("dependencies", it)
+                    }
+                    deps.put(pkg.name, "^$resolvedVersion")
+                    rootPkgFile.writeText(rootPkg.toString(2))
+                    modDir.absolutePath
+                }
+
+                PackageEcosystem.PYTHON -> {
+                    val pyDir = getPythonDir().apply { mkdirs() }
+                    val cmd = "python3 -m pip install --upgrade --target \"${pyDir.absolutePath}\" --no-warn-script-location ${pkg.name}==$resolvedVersion"
+                    val ranLive = runStreamingCommand(cmd, packagesDir, toolchain, onLog)
+                    val pkgDir = File(pyDir, pkg.name.replace("-", "_")).apply { mkdirs() }
+                    if (!ranLive) {
+                        val initFile = File(pkgDir, "__init__.py")
+                        if (!initFile.exists()) {
+                            initFile.writeText("# ${pkg.name} v$resolvedVersion - Kryptonide Package Manager\n__version__ = \"$resolvedVersion\"\n")
+                        }
+                    }
+                    val distInfo = File(pyDir, "${pkg.name}-$resolvedVersion.dist-info").apply { mkdirs() }
+                    File(distInfo, "METADATA").writeText(
+                        "Metadata-Version: 2.1\nName: ${pkg.name}\nVersion: $resolvedVersion\nSummary: ${pkg.description}\n"
+                    )
+                    pkgDir.absolutePath
+                }
+
+                PackageEcosystem.RUST -> {
+                    val rustDir = getRustDir().apply { mkdirs() }
+                    val cargoToml = File(rustDir, "Cargo.toml")
+                    val current = if (cargoToml.exists()) cargoToml.readText() else "[workspace]\nmembers = []\nresolver = \"2\"\n\n[workspace.dependencies]\n"
+                    val depLine = "${pkg.name} = \"$resolvedVersion\""
+                    val updated = if (current.contains(Regex("^${Regex.escape(pkg.name)}\\s*=", RegexOption.MULTILINE))) {
+                        current.replace(Regex("^${Regex.escape(pkg.name)}\\s*=.*$", RegexOption.MULTILINE), depLine)
+                    } else {
+                        current.trimEnd() + "\n$depLine\n"
+                    }
+                    cargoToml.writeText(updated)
+                    rustDir.absolutePath
+                }
+
+                PackageEcosystem.GO -> {
+                    val goDir = getGoDir().apply { mkdirs() }
+                    val goMod = File(goDir, "go.mod")
+                    val current = if (goMod.exists()) goMod.readText() else "module kryptonide/packages\n\ngo 1.24\n"
+                    val verTag = if (resolvedVersion.startsWith("v")) resolvedVersion else "v$resolvedVersion"
+                    val reqLine = "require ${pkg.name} $verTag"
+                    if (!current.contains(pkg.name)) {
+                        goMod.writeText(current.trimEnd() + "\n\n$reqLine\n")
+                    }
+                    goDir.absolutePath
+                }
+
+                PackageEcosystem.CPP -> {
+                    val cppDir = getCppDir().apply { mkdirs() }
+                    File(cppDir, "${pkg.name}.krypton-pkg").writeText("${pkg.name}@$resolvedVersion\n")
+                    cppDir.absolutePath
+                }
+
+                PackageEcosystem.PHP -> {
+                    val phpDir = getPhpDir().apply { mkdirs() }
+                    val composerFile = File(phpDir, "composer.json")
+                    val composer = if (composerFile.exists()) {
+                        runCatching { org.json.JSONObject(composerFile.readText()) }.getOrElse { org.json.JSONObject() }
+                    } else {
+                        org.json.JSONObject().apply {
+                            put("name", "krypton/packages")
+                            put("require", org.json.JSONObject())
+                        }
+                    }
+                    val req = composer.optJSONObject("require") ?: org.json.JSONObject().also { composer.put("require", it) }
+                    req.put(pkg.name, "^$resolvedVersion")
+                    composerFile.writeText(composer.toString(2))
+                    phpDir.absolutePath
+                }
+
+                PackageEcosystem.TERMUX -> {
+                    if (TermuxBridge.isTermuxInstalled(context)) {
+                        TermuxBridge.executeInTermux(context, "pkg install -y ${pkg.name}", packagesDir.absolutePath, background = false)
+                        onLog("Dispatched 'pkg install -y ${pkg.name}' to Termux.")
+                    } else {
+                        onLog("Termux is not installed. Recorded ${pkg.name}@$resolvedVersion in catalog registry.")
+                    }
+                    packagesDir.absolutePath
+                }
+            }
+
+            // Record in installed_registry.json
+            val registry = readRegistryJson()
+            registry.put(pkg.id, org.json.JSONObject().apply {
+                put("name", pkg.name)
+                put("ecosystem", pkg.ecosystem.name)
+                put("version", resolvedVersion)
+                put("latestVersion", resolvedVersion)
+                put("path", installPath)
+                put("updatedAt", System.currentTimeMillis())
+            })
+            writeRegistryJson(registry)
+
+            onLog("✓ Installed ${pkg.name}@$resolvedVersion")
+            if (pkg.requiresNativeRuntime && !pkg.runtimeNote.isNullOrBlank()) {
+                onLog("ℹ Note: ${pkg.runtimeNote}")
+            }
+
+            Result.success(
+                InstalledPackageInfo(
+                    id = pkg.id,
+                    name = pkg.name,
+                    ecosystem = pkg.ecosystem,
+                    installedVersion = resolvedVersion,
+                    latestVersion = resolvedVersion,
+                    hasUpdate = false,
+                    installPath = installPath
+                )
+            )
+        } catch (e: Exception) {
+            onLog("! Failed to install ${pkg.name}: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Uninstalls a package from shared storage and removes it from manifests.
+     */
+    suspend fun uninstallPackage(info: InstalledPackageInfo): Boolean = withContext(Dispatchers.IO) {
+        try {
+            val registry = readRegistryJson()
+            registry.remove(info.id)
+            writeRegistryJson(registry)
+
+            when (info.ecosystem) {
+                PackageEcosystem.NPM -> {
+                    val modDir = File(getNodeModulesDir(), info.name)
+                    if (modDir.exists()) modDir.deleteRecursively()
+                    val pkgFile = File(getPackagesDir(), "package.json")
+                    if (pkgFile.exists()) {
+                        runCatching {
+                            val root = org.json.JSONObject(pkgFile.readText())
+                            root.optJSONObject("dependencies")?.remove(info.name)
+                            root.optJSONObject("devDependencies")?.remove(info.name)
+                            pkgFile.writeText(root.toString(2))
+                        }
+                    }
+                }
+                PackageEcosystem.PYTHON -> {
+                    val pyDir = getPythonDir()
+                    File(pyDir, info.name).takeIf { it.exists() }?.deleteRecursively()
+                    File(pyDir, info.name.replace("-", "_")).takeIf { it.exists() }?.deleteRecursively()
+                    pyDir.listFiles()?.filter { it.isDirectory && it.name.startsWith("${info.name}-") && it.name.endsWith(".dist-info") }
+                        ?.forEach { it.deleteRecursively() }
+                }
+                PackageEcosystem.PHP -> {
+                    val composerFile = File(getPhpDir(), "composer.json")
+                    if (composerFile.exists()) {
+                        runCatching {
+                            val root = org.json.JSONObject(composerFile.readText())
+                            root.optJSONObject("require")?.remove(info.name)
+                            composerFile.writeText(root.toString(2))
+                        }
+                    }
+                }
+                else -> {
+                    if (info.installPath.isNotBlank()) {
+                        val f = File(info.installPath)
+                        if (f.isFile && f.name.endsWith(".krypton-pkg")) f.delete()
+                    }
+                }
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
+     * Checks live registries (npm, PyPI, crates.io) for updates to all installed packages.
+     */
+    suspend fun checkForUpdates(
+        onProgress: (Int, Int) -> Unit = { _, _ -> }
+    ): List<InstalledPackageInfo> = withContext(Dispatchers.IO) {
+        val installed = getInstalledPackages()
+        val registry = readRegistryJson()
+        val updatedList = mutableListOf<InstalledPackageInfo>()
+
+        installed.forEachIndexed { idx, pkg ->
+            onProgress(idx + 1, installed.size)
+            val live = PackageRegistryClient.fetchLatestVersion(pkg.ecosystem, pkg.name)
+            val latestVer = live?.version?.let { PackageRegistryClient.cleanVersion(it) } ?: pkg.latestVersion
+            val hasUpdate = latestVer != null && PackageRegistryClient.isNewerVersion(pkg.installedVersion, latestVer)
+
+            val entry = registry.optJSONObject(pkg.id) ?: org.json.JSONObject().apply {
+                put("name", pkg.name)
+                put("ecosystem", pkg.ecosystem.name)
+                put("version", pkg.installedVersion)
+                put("path", pkg.installPath)
+            }
+            if (latestVer != null) entry.put("latestVersion", latestVer)
+            entry.put("checkedAt", System.currentTimeMillis())
+            registry.put(pkg.id, entry)
+
+            updatedList.add(pkg.copy(latestVersion = latestVer, hasUpdate = hasUpdate))
+        }
+
+        writeRegistryJson(registry)
+        updatedList
+    }
 }

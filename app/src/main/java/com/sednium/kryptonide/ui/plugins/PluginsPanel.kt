@@ -39,6 +39,7 @@ fun PluginsPanel(manager: PluginManager) {
     val context  = androidx.compose.ui.platform.LocalContext.current
     var query    by remember { mutableStateOf("") }
     var viewingLogsForPlugin by remember { mutableStateOf<PluginInfo?>(null) }
+    var activeSection by remember { mutableStateOf("extensions") } // "extensions" | "packages" | "updates"
     val filtered = remember(state.plugins, state.activeCategory, state.searchQuery) {
         state.plugins.filter { p ->
             (state.activeCategory == PluginCategory.ALL || p.category == state.activeCategory) &&
@@ -75,27 +76,95 @@ fun PluginsPanel(manager: PluginManager) {
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Lucide.Puzzle, null, tint = colors.Secondary, modifier = Modifier.size(20.dp))
+            Icon(
+                if (activeSection == "extensions") Lucide.Puzzle else Lucide.Package,
+                null,
+                tint = colors.Secondary,
+                modifier = Modifier.size(20.dp)
+            )
             Spacer(Modifier.width(8.dp))
-            Text("Extensions", color = colors.OnBackground, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                when (activeSection) {
+                    "packages" -> "Packages"
+                    "updates" -> "Package Updates"
+                    else -> "Extensions"
+                },
+                color = colors.OnBackground,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold
+            )
             Spacer(Modifier.weight(1f))
 
-            IconButton(
-                onClick = { filePicker.launch("*/*") },
-                modifier = Modifier.size(28.dp)
-            ) {
-                Icon(
-                    Lucide.FolderOpen,
-                    contentDescription = "Install from VSIX / ZIP",
-                    tint = colors.Primary,
-                    modifier = Modifier.size(17.dp)
-                )
+            if (activeSection == "extensions") {
+                IconButton(
+                    onClick = { filePicker.launch("*/*") },
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        Lucide.FolderOpen,
+                        contentDescription = "Install from VSIX / ZIP",
+                        tint = colors.Primary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                Text("${filtered.size} results", color = colors.Muted, fontSize = 11.sp)
             }
-            Spacer(Modifier.width(6.dp))
-            Text("${filtered.size} results", color = colors.Muted, fontSize = 11.sp)
+        }
+
+        // ── Top Mode Switcher (Extensions | Packages | Updates) ──────────────
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(colors.Surface)
+                .padding(horizontal = 12.dp)
+                .padding(bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf(
+                "extensions" to "Extensions",
+                "packages" to "Packages",
+                "updates" to "Updates"
+            ).forEach { (id, label) ->
+                val isSelected = activeSection == id
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isSelected) colors.Primary.copy(alpha = 0.16f) else Color.Transparent)
+                        .border(
+                            1.dp,
+                            if (isSelected) colors.Primary else colors.Border.copy(alpha = 0.5f),
+                            RoundedCornerShape(8.dp)
+                        )
+                        .clickable { activeSection = id }
+                        .padding(vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = label,
+                        color = if (isSelected) colors.Primary else colors.Muted,
+                        fontSize = 11.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                    )
+                }
+            }
         }
 
         HorizontalDivider(color = colors.Border, thickness = 0.5.dp)
+
+        if (activeSection == "packages") {
+            com.sednium.kryptonide.ui.packages.PackagesPanel(
+                initialTab = com.sednium.kryptonide.ui.packages.PackagesSubTab.BROWSE
+            )
+            return@Column
+        }
+        if (activeSection == "updates") {
+            com.sednium.kryptonide.ui.packages.PackagesPanel(
+                initialTab = com.sednium.kryptonide.ui.packages.PackagesSubTab.UPDATES
+            )
+            return@Column
+        }
 
         // ── Search ────────────────────────────────────────────────────────────
         OutlinedTextField(

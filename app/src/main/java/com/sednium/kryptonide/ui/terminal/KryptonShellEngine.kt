@@ -1065,18 +1065,75 @@ object KryptonShellEngine {
         }
     }
 
-    private fun executePkg(context: Context, args: List<String>, currentDir: String): ShellResult {
-        if (!TermuxBridge.isTermuxInstalled(context)) {
-            return ShellResult(
-                output = "${ANSI_CYAN}Kryptonide Standalone Package Engine:${ANSI_RESET}\n" +
-                        "  • Run ${ANSI_YELLOW}npm install <package>${ANSI_RESET} for JavaScript / Node modules.\n" +
-                        "  • Run ${ANSI_YELLOW}pip install <package>${ANSI_RESET} for Python packages.\n" +
-                        "Both run 100% standalone inside Kryptonide without external dependencies."
+    private suspend fun executePkg(context: Context, args: List<String>, currentDir: String): ShellResult {
+        if (TermuxBridge.isTermuxInstalled(context) && args.isNotEmpty() && args[0].lowercase() != "catalog") {
+            val cmd = "pkg " + args.joinToString(" ")
+            TermuxBridge.executeInTermux(context, cmd, currentDir, background = false)
+            return ShellResult(output = "${ANSI_GREEN}Running '$cmd' in Termux…$ANSI_RESET")
+        }
+
+        val sub = args.firstOrNull()?.lowercase() ?: "help"
+        return when (sub) {
+            "search" -> {
+                val query = args.drop(1).joinToString(" ").trim()
+                val matches = com.sednium.kryptonide.ui.packages.PackageCatalog.search(query)
+                if (matches.isEmpty()) {
+                    ShellResult(output = "No catalog packages matched '$query'.")
+                } else {
+                    val lines = matches.take(25).joinToString("\n") {
+                        "  ${ANSI_CYAN}${it.name}${ANSI_RESET} (${it.ecosystem.label} v${it.defaultVersion}) — ${it.description}"
+                    }
+                    ShellResult(output = "${ANSI_BOLD}Matching packages (${matches.size}):${ANSI_RESET}\n$lines")
+                }
+            }
+            "list", "list-all" -> {
+                val all = com.sednium.kryptonide.ui.packages.PackageCatalog.allPackages
+                val lines = all.take(40).joinToString("\n") {
+                    "  ${ANSI_GREEN}${it.name}${ANSI_RESET} [${it.ecosystem.label}] v${it.defaultVersion}"
+                }
+                ShellResult(output = "${ANSI_BOLD}Kryptonide Catalog (${all.size} packages):${ANSI_RESET}\n$lines\n${ANSI_GRAY}...open Extensions → Packages to browse all.$ANSI_RESET")
+            }
+            "update", "upgrade" -> {
+                val updated = com.sednium.kryptonide.ui.packages.PackageInstaller.checkForUpdates()
+                val outdated = updated.filter { it.hasUpdate }
+                if (outdated.isEmpty()) {
+                    ShellResult(output = "${ANSI_GREEN}All ${updated.size} installed package(s) are up to date.${ANSI_RESET}")
+                } else {
+                    val lines = outdated.joinToString("\n") {
+                        "  ${ANSI_YELLOW}${it.name}${ANSI_RESET}: ${it.installedVersion} → ${ANSI_GREEN}${it.latestVersion}${ANSI_RESET}"
+                    }
+                    ShellResult(output = "${ANSI_BOLD}${outdated.size} update(s) available:${ANSI_RESET}\n$lines\n${ANSI_GRAY}Open Extensions → Updates to install them.$ANSI_RESET")
+                }
+            }
+            "install" -> {
+                val target = args.drop(1).firstOrNull { !it.startsWith("-") }
+                    ?: return ShellResult(error = "pkg install: missing package name")
+                val match = com.sednium.kryptonide.ui.packages.PackageCatalog.findByName(target)
+                    ?: com.sednium.kryptonide.ui.packages.CatalogPackage(
+                        id = "termux:$target",
+                        name = target,
+                        ecosystem = com.sednium.kryptonide.ui.packages.PackageEcosystem.TERMUX,
+                        category = com.sednium.kryptonide.ui.packages.PackageCategory.TERMUX_CLI,
+                        description = "Termux / CLI package",
+                        defaultVersion = "latest",
+                        requiresNativeRuntime = true,
+                        runtimeNote = "Install Termux to run native binary packages."
+                    )
+                val logs = mutableListOf<String>()
+                val res = com.sednium.kryptonide.ui.packages.PackageInstaller.installCatalogPackage(context, match) { logs.add(it) }
+                if (res.isSuccess) ShellResult(output = logs.joinToString("\n"))
+                else ShellResult(error = logs.joinToString("\n"))
+            }
+            else -> ShellResult(
+                output = "${ANSI_CYAN}Kryptonide Package Manager (pkg):${ANSI_RESET}\n" +
+                    "  • ${ANSI_YELLOW}pkg search <name>${ANSI_RESET}   Search ${com.sednium.kryptonide.ui.packages.PackageCatalog.allPackages.size}+ curated packages\n" +
+                    "  • ${ANSI_YELLOW}pkg list${ANSI_RESET}            List catalog packages\n" +
+                    "  • ${ANSI_YELLOW}pkg install <name>${ANSI_RESET}  Install from catalog (or Termux if installed)\n" +
+                    "  • ${ANSI_YELLOW}pkg update${ANSI_RESET}          Check live npm / PyPI / crates.io updates\n" +
+                    "  • ${ANSI_YELLOW}npm install <pkg>${ANSI_RESET}   Install JS/TS packages (e.g. remotion, react)\n" +
+                    "  • ${ANSI_YELLOW}pip install <pkg>${ANSI_RESET}   Install Python packages"
             )
         }
-        val cmd = "pkg " + args.joinToString(" ")
-        TermuxBridge.executeInTermux(context, cmd, currentDir, background = false)
-        return ShellResult(output = "${ANSI_GREEN}Running '$cmd' in Termux…$ANSI_RESET")
     }
 
     private fun executeWhich(context: Context, args: List<String>): ShellResult {
@@ -1319,6 +1376,45 @@ object KryptonShellEngine {
         currentDir: String,
         projectRoot: String
     ): ShellResult {
+        // Delegate to real npm/npx binary when a native toolchain (e.g. Termux) is available
+        val toolchain = ToolchainDetector.detect(context)
+        val realBin = File("${toolchain.prefix}/bin/${cmd.lowercase()}")
+        if (realBin.exists() && realBin.canExecute()) {
+            val safeArgs = if (cmd.equals("npm", ignoreCase = true) &&
+                args.firstOrNull()?.lowercase() in listOf("install", "i", "add") &&
+                args.none { it == "--no-bin-links" }
+            ) {
+                listOf(realBin.absolutePath, args[0], "--no-bin-links") + args.drop(1)
+            } else {
+                listOf(realBin.absolutePath) + args
+            }
+            return runProcess(context, toolchain, safeArgs, currentDir)
+        }
+
+        // Proper standalone npx handling
+        if (cmd.equals("npx", ignoreCase = true)) {
+            val target = args.firstOrNull() ?: return ShellResult(
+                output = "${ANSI_BOLD}npx - Execute npm package binaries${ANSI_RESET}\nUsage: npx <package> [args...]"
+            )
+            val cleanTarget = target.substringBefore("@").lowercase()
+            if (cleanTarget in listOf("create-video", "remotion") || target.startsWith("@remotion/")) {
+                return ShellResult(
+                    output = "${ANSI_YELLOW}⚠ '$target' requires a real Node.js + Chromium + FFmpeg runtime.${ANSI_RESET}\n" +
+                        "Kryptonide's built-in shell cannot execute native video rendering binaries directly.\n\n" +
+                        "${ANSI_CYAN}To run full Remotion on Android (via Termux):${ANSI_RESET}\n" +
+                        "  1. ${ANSI_GREEN}pkg install nodejs-lts ffmpeg x11-repo && pkg install chromium${ANSI_RESET}\n" +
+                        "  2. ${ANSI_GREEN}npx create-video@latest${ANSI_RESET}\n\n" +
+                        "${ANSI_GRAY}Tip: You can still add Remotion packages to package.json via:\n" +
+                        "  npm install remotion @remotion/cli @remotion/player${ANSI_RESET}"
+                )
+            }
+            return ShellResult(
+                output = "${ANSI_YELLOW}npx '$target' requires a native Node.js runtime.${ANSI_RESET}\n" +
+                    "Install Node.js in Termux (${ANSI_GREEN}pkg install nodejs-lts${ANSI_RESET}) to execute npx binaries,\n" +
+                    "or install the package metadata with ${ANSI_CYAN}npm install $target${ANSI_RESET}."
+            )
+        }
+
         if (args.isEmpty()) {
             return ShellResult(output = """
                 ${ANSI_BOLD}npm - Node Package Manager (Kryptonide Standalone Engine)${ANSI_RESET}
@@ -1659,10 +1755,20 @@ object KryptonShellEngine {
             val sb = StringBuilder()
             sb.append("${ANSI_GREEN}added ${targetPackages.size} package(s), and audited ${targetPackages.size} package(s) in ${String.format(Locale.US, "%.2f", elapsed)}s${ANSI_RESET}\n")
             sb.append("found 0 vulnerabilities\n\n")
+            val nativeNotes = mutableListOf<String>()
             for (s in installedSummaries) {
                 sb.append("✓ ${ANSI_BOLD}${ANSI_CYAN}$s${ANSI_RESET} ${ANSI_GRAY}(no-bin-links mode)${ANSI_RESET}\n")
+                val pkgBase = s.substringBeforeLast("@")
+                val catalogEntry = com.sednium.kryptonide.ui.packages.PackageCatalog.findByName(pkgBase, com.sednium.kryptonide.ui.packages.PackageEcosystem.NPM)
+                if (catalogEntry?.requiresNativeRuntime == true && !catalogEntry.runtimeNote.isNullOrBlank()) {
+                    nativeNotes.add("  • $pkgBase: ${catalogEntry.runtimeNote}")
+                }
             }
-            sb.append("${ANSI_GRAY}Updated package.json & node_modules. Live preview ready.$ANSI_RESET")
+            if (nativeNotes.isNotEmpty()) {
+                sb.append("\n${ANSI_YELLOW}ℹ Native runtime required for execution:${ANSI_RESET}\n")
+                nativeNotes.forEach { sb.append("$it\n") }
+            }
+            sb.append("${ANSI_GRAY}Updated package.json & node_modules.$ANSI_RESET")
 
             return ShellResult(output = sb.toString().trimEnd())
         }
